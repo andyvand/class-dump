@@ -4,18 +4,13 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#import <MobileSafariFramework/__SFCrashBannerAccessibility_super.h>
-
-@interface (null) : __SFCrashBannerAccessibility_super
+@interface (null)
 {
 }
 
-+ (Class);
 + (id);
-+ (void);
-- (_Bool);
-- (void);
-- (_Bool);
++ (id);
++ (id);
 - (id);
 
 @end

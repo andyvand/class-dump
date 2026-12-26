@@ -179,6 +179,78 @@
     return protocol;
 }
 
+// Raw bytes at a VM address, from the dumped image when it backs the
+// address and from the backing dyld_shared_cache otherwise.
+- (NSData *)bytesAtAddress:(uint64_t)address length:(NSUInteger)length;
+{
+    if (address == 0 || length == 0) return nil;
+    if ([self.machOFile segmentContainingAddress:(NSUInteger)address] != nil) {
+        NSUInteger offset = [self.machOFile dataOffsetForAddress:(NSUInteger)address];
+        NSData *data = self.machOFile.data;
+        if (offset != 0 && offset + length <= [data length])
+            return [data subdataWithRange:NSMakeRange(offset, length)];
+        return nil;
+    }
+    NSData *data = [self.machOFile.backingCache bytesAtAddress:address length:length];
+    return [data length] == length ? data : nil;
+}
+
+// In a dyld_shared_cache, a class whose categories were attached at cache
+// build time has its baseMethods / baseProperties / baseProtocols pointer
+// tagged with bit 0 and aimed at a `relative_list_list_t` instead of a plain
+// list:
+//     uint32_t entsize, count;
+//     struct { uint64_t imageIndex : 16; int64_t listOffset : 48; } [count];
+// Each entry is one image's contribution (categories first, the class's own
+// list last); listOffset is relative to the entry itself. Return the list
+// this image should print for the class: the last entry that lives inside
+// the dumped image. Categories are dumped separately from __objc_catlist,
+// and lists from other images don't belong in this image's header.
+// Untagged addresses are returned unchanged; 0 means "nothing to print".
+- (uint64_t)ownListAddressForListPointer:(uint64_t)address;
+{
+    if ((address & 1) == 0) return address;
+    uint64_t base = address & ~1ULL;
+
+    NSData *header = [self bytesAtAddress:base length:8];
+    if (header == nil) return 0;
+    uint32_t entsize, count;
+    memcpy(&entsize, [header bytes], 4);
+    memcpy(&count, (const uint8_t *)[header bytes] + 4, 4);
+    if (entsize != 8 || count == 0 || count > 0x10000) return 0;
+
+    NSData *entries = [self bytesAtAddress:base + 8 length:(NSUInteger)count * 8];
+    if (entries == nil) return 0;
+    const uint8_t *e = (const uint8_t *)[entries bytes];
+    for (uint32_t index = count; index-- > 0; ) {
+        int64_t raw;
+        memcpy(&raw, e + (NSUInteger)index * 8, 8);
+        uint64_t entryAddress = base + 8 + (uint64_t)index * 8;
+        uint64_t list = (uint64_t)((int64_t)entryAddress + (raw >> 16));
+        if ([self.machOFile segmentContainingAddress:(NSUInteger)list] != nil)
+            return list;
+    }
+    return 0;
+}
+
+// Name of the class whose objc2_class structure sits at `address` in the
+// backing dyld_shared_cache (i.e. a class defined by another cache image).
+- (NSString *)cacheClassNameAtClassObjectAddress:(uint64_t)address;
+{
+    CDDyldCache *cache = self.machOFile.backingCache;
+    if (cache == nil || address == 0 || ![cache containsAddress:address]) return nil;
+
+    uint64_t dataPtr = 0, nameAddr = 0;
+    if (![cache readResolvedPointerAtAddress:address + 32 into:&dataPtr]) return nil;
+    dataPtr &= ~7ULL;
+    if (dataPtr == 0) return nil;
+    // class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout, name
+    if (![cache readResolvedPointerAtAddress:dataPtr + 24 into:&nameAddr] || nameAddr == 0) return nil;
+    NSString *name = [cache stringAtAddress:nameAddr];
+    if ([name length] == 0) return nil;
+    return [CDSwiftDemangler cleanClassName:name];
+}
+
 // Cheaply read just the `name` field out of an objc2_class structure at the
 // given address. Used as a fallback when classWithAddress: misses (e.g. the
 // target class lives in another image inside a fileset / dyld_shared_cache).
@@ -186,6 +258,9 @@
 {
     if (address == 0)
         return nil;
+
+    if ([self.machOFile segmentContainingAddress:(NSUInteger)address] == nil)
+        return [self cacheClassNameAtClassObjectAddress:address];
 
     CDMachOFileDataCursor *cursor = [[CDMachOFileDataCursor alloc] initWithFile:self.machOFile address:address];
     if ([cursor offset] == 0) return nil;
@@ -382,7 +457,15 @@
             //NSLog(@"class: got external class name (1): %@", [aClass superClassName]);
         } else if (objc2Class.superclass != 0) {
             CDOCClass *sc = [self loadClassAtAddress:objc2Class.superclass];
-            aClass.superClassRef = [[CDOCClassReference alloc] initWithClassObject:sc];
+            if (sc != nil) {
+                aClass.superClassRef = [[CDOCClassReference alloc] initWithClassObject:sc];
+            } else {
+                // Superclass lives in another image of the shared cache
+                // (NSObject, most of the time): take its name from there.
+                NSString *cacheName = [self cacheClassNameAtClassObjectAddress:objc2Class.superclass];
+                if ([cacheName length] > 0)
+                    aClass.superClassRef = [[CDOCClassReference alloc] initWithClassName:cacheName];
+            }
         }
         
         if (superClassName) {
@@ -410,6 +493,7 @@
 - (NSArray *)loadPropertiesAtAddress:(uint64_t)address;
 {
     NSMutableArray *properties = [NSMutableArray array];
+    address = [self ownListAddressForListPointer:address];
     if (address != 0) {
         struct cd_objc2_list_header listHeader;
         
@@ -428,6 +512,9 @@
             objc2Property.attributes = [cursor readPtr];
             NSString *name = [self.machOFile stringAtAddress:objc2Property.name];
             NSString *attributes = [self.machOFile stringAtAddress:objc2Property.attributes];
+            // An unresolvable name/attribute pointer means this isn't a
+            // real property entry; a nil name would crash the visitors.
+            if (name == nil || attributes == nil) continue;
             
             CDOCProperty *property = [[CDOCProperty alloc] initWithName:name attributes:attributes];
             [properties addObject:property];
@@ -490,6 +577,7 @@
 {
     NSMutableArray *methods = [NSMutableArray array];
 
+    address = [self ownListAddressForListPointer:address];
     if (address == 0) return methods;
 
     CDMachOFileDataCursor *cursor = [[CDMachOFileDataCursor alloc] initWithFile:self.machOFile address:address];
@@ -503,10 +591,19 @@
     uint32_t entsize    = rawEntsize & 0x0000FFFC;
     BOOL isSmall        = (rawEntsize & 0x80000000) != 0;
     BOOL directSelector = (rawEntsize & 0x40000000) != 0;
+    BOOL sharedTypes    = (rawEntsize & 0x20000000) != 0;
     uint32_t count      = [cursor readInt32];
     if (count > 0x10000) return methods;
 
     if (isSmall) {
+        // Non-zero only when this method list sits inside the backing
+        // dyld_shared_cache (i.e. the image was extracted from it).
+        uint64_t sharedSelectorBase = 0;
+        CDDyldCache *backingCache = self.machOFile.backingCache;
+        if (backingCache != nil && [backingCache containsAddress:address]) {
+            sharedSelectorBase = [backingCache relativeMethodSelectorBaseAddress];
+        }
+
         // entsize should be 12 (3 × int32). The relative offsets are signed
         // int32 values relative to the position of *that* offset slot.
         for (uint32_t index = 0; index < count; index++) {
@@ -539,7 +636,22 @@
             // reference slot (a 64-bit pointer to the actual UTF-8 string).
             // For direct selectors, nameTargetVMAddr points to the string itself.
             NSString *name = nil;
-            if (directSelector) {
+            // Method lists that live inside a dyld_shared_cache don't use
+            // slot-relative name offsets at all: the cache builder rewrites
+            // every `name` field into an offset from one cache-wide selector
+            // base (see -[CDDyldCache relativeMethodSelectorBaseAddress]),
+            // and dsc_extractor copies the lists out unchanged. Decoding
+            // them slot-relative lands at an arbitrary spot in some
+            // unrelated string, which is where blank and garbled method
+            // names in cache dumps come from. Try the cache base first and
+            // only fall through to the on-disk decoding if it doesn't land
+            // exactly on the first byte of a string.
+            if (sharedSelectorBase != 0) {
+                name = [self cacheSelectorAtAddress:(uint64_t)((int64_t)sharedSelectorBase + (int64_t)nameOff)];
+            }
+            if (name != nil) {
+                // resolved against the shared cache
+            } else if (directSelector) {
                 name = [self.machOFile stringAtAddress:nameTargetVMAddr];
                 // Cache-extracted dylibs frequently emit small method lists
                 // whose direct-selector nameOff lands a few bytes *inside* the
@@ -570,11 +682,19 @@
                     if ([alt length] > 0) name = alt;
                 }
             }
-            NSString *types = [self.machOFile stringAtAddress:typeTargetVMAddr];
+            // Newer caches (flag 0x20000000 in the list header) pool the
+            // type strings next to the selectors and measure `types` from
+            // the same cache-wide base; older ones keep it slot-relative.
+            NSString *types = nil;
+            if (sharedSelectorBase != 0 && sharedTypes)
+                types = [self cacheSelectorAtAddress:(uint64_t)((int64_t)sharedSelectorBase + (int64_t)typeOff)];
+            if (types == nil)
+                types = [self.machOFile stringAtAddress:typeTargetVMAddr];
 
             if (extendedMethodTypesCursor) {
                 uint64_t extendedMethodTypes = [extendedMethodTypesCursor readPtr];
-                types = [self.machOFile stringAtAddress:extendedMethodTypes];
+                NSString *extended = [self.machOFile stringAtAddress:extendedMethodTypes];
+                if (extended != nil) types = extended;
             }
 
             CDOCMethod *method = [[CDOCMethod alloc] initWithName:name typeString:types address:impVMAddr];
@@ -605,6 +725,20 @@
     }
 
     return [methods reversedArray];
+}
+
+// Selector string at a cache vmaddr, or nil unless `address` is the first
+// byte of a non-empty string (preceded by a NUL) in the backing cache.
+- (NSString *)cacheSelectorAtAddress:(uint64_t)address;
+{
+    CDDyldCache *cache = self.machOFile.backingCache;
+    if (cache == nil || address == 0) return nil;
+    NSData *prev = [cache bytesAtAddress:address - 1 length:2];
+    if ([prev length] < 2) return nil;
+    const uint8_t *b = (const uint8_t *)[prev bytes];
+    if (b[0] != 0 || b[1] == 0) return nil;
+    NSString *name = [cache stringAtAddress:address];
+    return [name length] > 0 ? name : nil;
 }
 
 - (uint64_t)firstByteOffsetOf:(CDMachOFileDataCursor *)cursor address:(uint64_t)address
@@ -661,6 +795,7 @@
 {
     NSMutableArray *addresses = [[NSMutableArray alloc] init];;
     
+    address = [self ownListAddressForListPointer:address];
     if (address != 0) {
         CDMachOFileDataCursor *cursor = [[CDMachOFileDataCursor alloc] initWithFile:self.machOFile address:address];
         if ([cursor offset] == 0) return [addresses copy];

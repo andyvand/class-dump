@@ -4,10 +4,9 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#import <swiftAccelerate/Accelerate.BNNS.UnaryLayer.h>
-
-@interface (null) : Accelerate.BNNS.UnaryLayer
+@interface (null)
 {
+    id;
 }
 
 @end

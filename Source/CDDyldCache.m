@@ -33,6 +33,8 @@ enum {
     kDscOffSubCacheArrayCount   = 0x18c,
     kDscOffSymbolFileUUID       = 0x190,
     kDscOffCacheSubType         = 0x1c8,
+    kDscOffObjcOptsOffset       = 0x1d0,
+    kDscOffObjcOptsSize         = 0x1d8,
 };
 
 // dyld_subcache_entry uses the wider (with fileSuffix) layout when the
@@ -129,6 +131,8 @@ static NSString *CDDscUUIDString(const uint8_t uuid[16])
             uuid[12], uuid[13], uuid[14], uuid[15]];
 }
 
+static uint64_t CDReadU64(NSData *data, NSUInteger offset);
+
 @implementation CDDyldCacheImageInfo
 - (instancetype)initWithAddress:(uint64_t)address path:(NSString *)path {
     if ((self = [super init])) { _address = address; _path = path; }
@@ -203,6 +207,9 @@ static NSString *CDDscUUIDString(const uint8_t uuid[16])
     // (where the actual __TEXT and __DATA pages live in split caches) hit the
     // right backing store.
     NSArray<CDDyldCacheSlice *> *_slices;
+
+    uint64_t _relMethodSelectorBase;
+    BOOL _relMethodSelectorBaseLoaded;
 }
 
 - (instancetype)initWithData:(NSData *)data
@@ -278,7 +285,8 @@ static NSString *CDDscUUIDString(const uint8_t uuid[16])
     // Apple's modern dyld_cache_header layout: subCacheArrayOffset/Count
     // live at file offsets 0x188/0x18c. Validate the values before trusting
     // them: a sensible offset is < mappingOffset (the header end) and the
-    // count is bounded (we've seen up to ~13 subcaches in shipping caches).
+    // count is bounded. Older caches have a handful of subcaches; macOS 26+
+    // universal caches split into ~80, so the cap has to be generous.
     if ((NSUInteger)_hdr.mappingOffset <= kDscOffSubCacheArrayCount + 4) return;
     const uint8_t *bytes = (const uint8_t *)[_data bytes];
     NSUInteger fileLen = [_data length];
@@ -287,7 +295,7 @@ static NSString *CDDscUUIDString(const uint8_t uuid[16])
     memcpy(&subOff, bytes + kDscOffSubCacheArrayOffset, 4);
     memcpy(&subCnt, bytes + kDscOffSubCacheArrayCount, 4);
     if (subOff == 0 || subCnt == 0) return;
-    if (subCnt > 64) return;
+    if (subCnt > 4096) return;
 
     // Pick the entry layout the same way dyld does: if `mappingOffset`
     // extends past `cacheSubType` (the field that was added together with
@@ -604,6 +612,407 @@ static NSString *CDDscUUIDString(const uint8_t uuid[16])
         }
     }
     return base == UINT64_MAX ? 0 : base;
+}
+
+// MARK: - Relative method selector base
+
+// Modern layout: dyld_cache_header.objcOptsOffset is a VM offset from the
+// cache base to an ObjCOptimizationHeader:
+//     uint32_t version, flags;
+//     uint64_t headerInfoROCacheOffset, headerInfoRWCacheOffset;
+//     uint64_t selectorHashTableCacheOffset, classHashTableCacheOffset;
+//     uint64_t protocolHashTableCacheOffset;
+//     uint64_t relativeMethodSelectorBaseAddressOffset;   // +0x30, from cache base
+- (uint64_t)_selectorBaseFromCacheHeader
+{
+    if (_hdr.mappingOffset < kDscOffObjcOptsSize + 8) return 0;
+    if ([_data length] < kDscOffObjcOptsSize + 8) return 0;
+    uint64_t optsOffset = CDReadU64(_data, kDscOffObjcOptsOffset);
+    uint64_t optsSize   = CDReadU64(_data, kDscOffObjcOptsSize);
+    if (optsOffset == 0 || optsSize < 0x38) return 0;
+
+    uint64_t base = [self cacheBaseAddress];
+    NSData *opt = [self bytesAtAddress:base + optsOffset length:0x38];
+    if ([opt length] < 0x38) return 0;
+    uint64_t relOffset = CDReadU64(opt, 0x30);
+    if (relOffset == 0) return 0;
+    uint64_t target = base + relOffset;
+    return [self containsAddress:target] ? target : 0;
+}
+
+// Legacy layout (macOS 13 / iOS 16): the same value lives in libobjc's
+// __TEXT,__objc_opt_ro section as `objc_opt_t` version 16, where it is a
+// signed 64-bit offset from the objc_opt_t itself at +0x28.
+- (uint64_t)_selectorBaseFromLibobjc
+{
+    uint64_t imageAddr = 0;
+    for (CDDyldCacheImageInfo *img in self.images) {
+        if ([img.path hasSuffix:@"/libobjc.A.dylib"]) { imageAddr = img.address; break; }
+    }
+    if (imageAddr == 0) return 0;
+
+    NSData *mh = [self bytesAtAddress:imageAddr length:32];
+    if ([mh length] < 32) return 0;
+    const uint8_t *h = (const uint8_t *)[mh bytes];
+    uint32_t magic, ncmds, sizeofcmds;
+    memcpy(&magic, h, 4);
+    memcpy(&ncmds, h + 16, 4);
+    memcpy(&sizeofcmds, h + 20, 4);
+    if (magic != 0xfeedfacf || sizeofcmds > 0x100000) return 0; // 64-bit only
+
+    NSData *cmds = [self bytesAtAddress:imageAddr + 32 length:sizeofcmds];
+    if ([cmds length] < sizeofcmds) return 0;
+    const uint8_t *p = (const uint8_t *)[cmds bytes];
+    NSUInteger off = 0;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= sizeofcmds; i++) {
+        uint32_t cmd, cmdsize;
+        memcpy(&cmd, p + off, 4);
+        memcpy(&cmdsize, p + off + 4, 4);
+        if (cmdsize < 8 || off + cmdsize > sizeofcmds) break;
+        if (cmd == 0x19 /* LC_SEGMENT_64 */ && cmdsize >= 72) {
+            uint32_t nsects;
+            memcpy(&nsects, p + off + 64, 4);
+            for (uint32_t s = 0; s < nsects; s++) {
+                NSUInteger so = off + 72 + (NSUInteger)s * 80;
+                if (so + 80 > off + cmdsize) break;
+                if (strncmp((const char *)p + so, "__objc_opt_ro", 16) != 0) continue;
+                uint64_t sectAddr, sectSize;
+                memcpy(&sectAddr, p + so + 32, 8);
+                memcpy(&sectSize, p + so + 40, 8);
+                if (sectSize < 0x30) return 0;
+                NSData *opt = [self bytesAtAddress:sectAddr length:0x30];
+                if ([opt length] < 0x30) return 0;
+                uint32_t version;
+                memcpy(&version, [opt bytes], 4);
+                if (version != 16) return 0; // only v16 carries the field
+                int64_t rel;
+                memcpy(&rel, (const uint8_t *)[opt bytes] + 0x28, 8);
+                if (rel == 0) return 0;
+                uint64_t target = (uint64_t)((int64_t)sectAddr + rel);
+                return [self containsAddress:target] ? target : 0;
+            }
+        }
+        off += cmdsize;
+    }
+    return 0;
+}
+
+- (uint64_t)relativeMethodSelectorBaseAddress
+{
+    if (!_relMethodSelectorBaseLoaded) {
+        uint64_t base = [self _selectorBaseFromCacheHeader];
+        if (base == 0) base = [self _selectorBaseFromLibobjc];
+        _relMethodSelectorBase = base;
+        _relMethodSelectorBaseLoaded = YES;
+    }
+    return _relMethodSelectorBase;
+}
+
+// MARK: - Slide info (exact rebase locations)
+
+static inline uint16_t CDSlideU16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t CDSlideU32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t CDSlideU64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+// Walk one dyld_cache_slide_info2 chain. `page` is the cache's copy of the
+// page (source of truth for the chain links); decoded values are stored
+// into `out` when the slot falls inside [outLo, outHi).
+static NSUInteger CDSlideV2Chain(const uint8_t *page, uint32_t pageSize, uint32_t startOff,
+                                 uint64_t deltaMask, uint64_t valueAdd,
+                                 uint64_t pageVM, uint8_t *out, uint64_t outLo, uint64_t outHi)
+{
+    NSUInteger n = 0;
+    const uint64_t valueMask = ~deltaMask;
+    const unsigned deltaShift = (unsigned)__builtin_ctzll(deltaMask) - 2;
+    uint32_t off = startOff;
+    uint32_t delta = 1;
+    while (delta != 0 && off + 8 <= pageSize) {
+        uint64_t raw = CDSlideU64(page + off);
+        delta = (uint32_t)((raw & deltaMask) >> deltaShift);
+        uint64_t value = raw & valueMask;
+        if (value != 0) value += valueAdd;
+        uint64_t slotVM = pageVM + off;
+        if (slotVM >= outLo && slotVM + 8 <= outHi) {
+            memcpy(out + (slotVM - outLo), &value, 8);
+            n++;
+        }
+        off += delta;
+    }
+    return n;
+}
+
+- (NSUInteger)_applySlideInfo:(const uint8_t *)info
+                     infoSize:(uint64_t)infoSize
+                   mappingVM:(uint64_t)mapVM
+                 mappingSize:(uint64_t)mapSize
+                 mappingData:(const uint8_t *)mapData
+                          to:(uint8_t *)out
+                       outLo:(uint64_t)outLo
+                       outHi:(uint64_t)outHi
+{
+    if (infoSize < 24) return 0;
+    NSUInteger n = 0;
+    uint32_t version = CDSlideU32(info);
+
+    if (version == 2) {
+        if (infoSize < 40) return 0;
+        uint32_t pageSize     = CDSlideU32(info + 4);
+        uint32_t startsOff    = CDSlideU32(info + 8);
+        uint32_t startsCount  = CDSlideU32(info + 12);
+        uint32_t extrasOff    = CDSlideU32(info + 16);
+        uint32_t extrasCount  = CDSlideU32(info + 20);
+        uint64_t deltaMask    = CDSlideU64(info + 24);
+        uint64_t valueAdd     = CDSlideU64(info + 32);
+        if (pageSize == 0 || deltaMask == 0 || __builtin_ctzll(deltaMask) < 2) return 0;
+        if ((uint64_t)startsOff + (uint64_t)startsCount * 2 > infoSize) return 0;
+        if ((uint64_t)extrasOff + (uint64_t)extrasCount * 2 > infoSize) extrasCount = 0;
+
+        uint64_t first = outLo > mapVM ? (outLo - mapVM) / pageSize : 0;
+        uint64_t last  = (outHi - mapVM + pageSize - 1) / pageSize;
+        if (last > startsCount) last = startsCount;
+        for (uint64_t pi = first; pi < last; pi++) {
+            if ((pi + 1) * pageSize > mapSize) break;
+            uint16_t start = CDSlideU16(info + startsOff + pi * 2);
+            if (start == 0x4000) continue; // DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE
+            const uint8_t *page = mapData + pi * pageSize;
+            uint64_t pageVM = mapVM + pi * pageSize;
+            if (start & 0x8000) {          // DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA
+                uint32_t ei = start & 0x3FFF;
+                while (ei < extrasCount) {
+                    uint16_t extra = CDSlideU16(info + extrasOff + ei * 2);
+                    n += CDSlideV2Chain(page, pageSize, (uint32_t)(extra & 0x3FFF) * 4,
+                                        deltaMask, valueAdd, pageVM, out, outLo, outHi);
+                    if (extra & 0x8000) break; // DYLD_CACHE_SLIDE_PAGE_ATTR_END
+                    ei++;
+                }
+            } else {
+                n += CDSlideV2Chain(page, pageSize, (uint32_t)start * 4,
+                                    deltaMask, valueAdd, pageVM, out, outLo, outHi);
+            }
+        }
+        return n;
+    }
+
+    if (version == 3 || version == 5) {
+        // Both: { u32 version, page_size, page_starts_count; (pad)
+        //         u64 auth_value_add / value_add; u16 page_starts[]; }
+        uint32_t pageSize    = CDSlideU32(info + 4);
+        uint32_t startsCount = CDSlideU32(info + 8);
+        uint64_t valueAdd    = CDSlideU64(info + 16);
+        if (pageSize == 0) return 0;
+        if (24 + (uint64_t)startsCount * 2 > infoSize) return 0;
+
+        uint64_t first = outLo > mapVM ? (outLo - mapVM) / pageSize : 0;
+        uint64_t last  = (outHi - mapVM + pageSize - 1) / pageSize;
+        if (last > startsCount) last = startsCount;
+        for (uint64_t pi = first; pi < last; pi++) {
+            if ((pi + 1) * pageSize > mapSize) break;
+            uint16_t start = CDSlideU16(info + 24 + pi * 2);
+            if (start == 0xFFFF) continue; // no rebase on this page
+            const uint8_t *page = mapData + pi * pageSize;
+            uint64_t pageVM = mapVM + pi * pageSize;
+            uint32_t off = start;
+            for (;;) {
+                if (off + 8 > pageSize) break;
+                uint64_t raw = CDSlideU64(page + off);
+                uint64_t next = (raw >> 52) & 0x7FF; // 8-byte strides
+                BOOL auth = (raw >> 63) != 0;
+                uint64_t value;
+                if (version == 3) {
+                    if (auth) {
+                        value = valueAdd + (raw & 0xFFFFFFFFULL);
+                    } else {
+                        // 51-bit packed pointer: top byte in bits 43..50.
+                        uint64_t top8 = (raw >> 43) & 0xFF;
+                        value = (top8 << 56) | (raw & 0x7FFFFFFFFFFULL);
+                    }
+                } else {
+                    // DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE: 34-bit runtime
+                    // offset from the cache base in both shapes.
+                    value = valueAdd + (raw & 0x3FFFFFFFFULL);
+                    if (!auth) value |= ((raw >> 34) & 0xFF) << 56;
+                }
+                uint64_t slotVM = pageVM + off;
+                if (slotVM >= outLo && slotVM + 8 <= outHi) {
+                    memcpy(out + (slotVM - outLo), &value, 8);
+                    n++;
+                }
+                if (next == 0) break;
+                off += (uint32_t)next * 8;
+            }
+        }
+        return n;
+    }
+
+    return 0; // v1 / v4 (32-bit) aren't needed for 64-bit ObjC metadata
+}
+
+- (NSUInteger)applySlideFixupsToBytes:(uint8_t *)bytes
+                               length:(NSUInteger)length
+                               vmaddr:(uint64_t)vmaddr
+{
+    if (bytes == NULL || length < 8) return 0;
+    NSUInteger total = 0;
+    uint64_t reqLo = vmaddr, reqHi = vmaddr + length;
+
+    for (CDDyldCacheSlice *s in _slices) {
+        const uint8_t *sb = (const uint8_t *)[s.data bytes];
+        NSUInteger slen = [s.data length];
+        if (slen < kDscOffMappingWithSlideCnt + 4) continue;
+        uint32_t mappingOffset = CDSlideU32(sb + 0x10);
+        if (mappingOffset <= kDscOffMappingWithSlideOff) continue; // header predates the table
+        uint32_t tableOff = CDSlideU32(sb + kDscOffMappingWithSlideOff);
+        uint32_t tableCnt = CDSlideU32(sb + kDscOffMappingWithSlideCnt);
+        if (tableOff == 0 || tableCnt == 0 || tableCnt > 64) continue;
+        if ((uint64_t)tableOff + (uint64_t)tableCnt * sizeof(struct cd_dsc_mapping_and_slide_info) > slen) continue;
+
+        for (uint32_t i = 0; i < tableCnt; i++) {
+            struct cd_dsc_mapping_and_slide_info mi;
+            memcpy(&mi, sb + tableOff + i * sizeof(mi), sizeof(mi));
+            if (mi.slideInfoFileSize == 0 || mi.slideInfoFileOffset == 0) continue;
+            if (mi.address >= reqHi || mi.address + mi.size <= reqLo) continue;
+            if (mi.slideInfoFileOffset + mi.slideInfoFileSize > slen) continue;
+            if (mi.fileOffset + mi.size > slen) continue;
+
+            uint64_t lo = MAX(reqLo, mi.address);
+            uint64_t hi = MIN(reqHi, mi.address + mi.size);
+            total += [self _applySlideInfo:sb + mi.slideInfoFileOffset
+                                  infoSize:mi.slideInfoFileSize
+                                 mappingVM:mi.address
+                               mappingSize:mi.size
+                               mappingData:sb + mi.fileOffset
+                                        to:bytes + (lo - reqLo)
+                                     outLo:lo
+                                     outHi:hi];
+        }
+    }
+    return total;
+}
+
+// MARK: - Slide info (rebase chains)
+
+// Walk the page chain that starts `first` bytes into the page at `page`
+// (pointing into the slice's file data), reporting every slot whose vmaddr
+// lies in [lo, hi).
+static void CDWalkSlideChain(const uint8_t *page, uint32_t pageSize, uint32_t first,
+                             uint32_t version, uint64_t valueAdd, uint64_t deltaMask,
+                             uint64_t pageVM, uint64_t lo, uint64_t hi,
+                             void (^block)(uint64_t, uint64_t))
+{
+    uint32_t off = first;
+    uint32_t deltaShift = (version == 2 && deltaMask != 0) ? (uint32_t)__builtin_ctzll(deltaMask) - 2 : 0;
+    for (;;) {
+        if (off + 8 > pageSize) return;
+        uint64_t raw;
+        memcpy(&raw, page + off, 8);
+        uint64_t target = 0, delta = 0;
+        if (version == 5) {
+            // DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE: runtimeOffset in bits
+            // 0..33 for both the auth and plain shapes, next in 52..62.
+            target = valueAdd + (raw & 0x3FFFFFFFFULL);
+            delta = ((raw >> 52) & 0x7FF) * 8;
+        } else if (version == 3) {
+            if (raw >> 63) target = valueAdd + (raw & 0xFFFFFFFFULL);   // auth: offset from cache base
+            else           target = raw & 0x000007FFFFFFFFFFULL;        // plain: 43-bit vmaddr (top byte dropped)
+            delta = ((raw >> 51) & 0x7FF) * 8;
+        } else { // version 2
+            target = raw & ~deltaMask;
+            if (target != 0) target += valueAdd;
+            delta = (raw & deltaMask) >> deltaShift;
+        }
+        uint64_t slot = pageVM + off;
+        if (slot >= lo && slot + 8 <= hi) block(slot, target);
+        if (delta == 0) return;
+        off += (uint32_t)delta;
+    }
+}
+
+- (BOOL)enumerateRebasesInRange:(uint64_t)address length:(uint64_t)length
+                     usingBlock:(void (^)(uint64_t slotAddress, uint64_t target))block;
+{
+    BOOL covered = NO;
+    uint64_t lo = address, hi = address + length;
+    for (CDDyldCacheSlice *s in _slices) {
+        const uint8_t *bytes = (const uint8_t *)[s.data bytes];
+        NSUInteger len = [s.data length];
+        if (len < kDscOffMappingWithSlideCnt + 4) continue;
+        uint32_t hdrEnd, tblOff, tblCnt;
+        memcpy(&hdrEnd, bytes + 0x10, 4); // mappingOffset doubles as header size
+        if (hdrEnd <= kDscOffMappingWithSlideOff) continue;
+        memcpy(&tblOff, bytes + kDscOffMappingWithSlideOff, 4);
+        memcpy(&tblCnt, bytes + kDscOffMappingWithSlideCnt, 4);
+        if (tblOff == 0 || tblCnt > 256
+            || (NSUInteger)tblOff + (NSUInteger)tblCnt * sizeof(struct cd_dsc_mapping_and_slide_info) > len) continue;
+
+        for (uint32_t m = 0; m < tblCnt; m++) {
+            struct cd_dsc_mapping_and_slide_info mi;
+            memcpy(&mi, bytes + tblOff + m * sizeof(mi), sizeof(mi));
+            if (hi <= mi.address || lo >= mi.address + mi.size) continue;
+            if (mi.slideInfoFileSize < 24 || mi.slideInfoFileOffset + mi.slideInfoFileSize > len) continue;
+            if (mi.fileOffset + mi.size > len) continue;
+
+            const uint8_t *si = bytes + mi.slideInfoFileOffset;
+            const uint8_t *siEnd = si + mi.slideInfoFileSize;
+            uint32_t version, pageSize;
+            memcpy(&version, si, 4);
+            memcpy(&pageSize, si + 4, 4);
+            if (pageSize == 0 || (pageSize & (pageSize - 1)) != 0) continue;
+
+            const uint8_t *starts = NULL, *extras = NULL;
+            uint32_t startsCount = 0, extrasCount = 0;
+            uint64_t valueAdd = 0, deltaMask = 0;
+            if (version == 5 || version == 3) {
+                // { version, page_size, page_starts_count, pad, value_add, page_starts[] }
+                memcpy(&startsCount, si + 8, 4);
+                memcpy(&valueAdd, si + 16, 8);
+                starts = si + 24;
+            } else if (version == 2) {
+                if (mi.slideInfoFileSize < 40) continue;
+                uint32_t startsOff, extrasOff;
+                memcpy(&startsOff, si + 8, 4);
+                memcpy(&startsCount, si + 12, 4);
+                memcpy(&extrasOff, si + 16, 4);
+                memcpy(&extrasCount, si + 20, 4);
+                memcpy(&deltaMask, si + 24, 8);
+                memcpy(&valueAdd, si + 32, 8);
+                starts = si + startsOff;
+                extras = si + extrasOff;
+                if (extras + (uint64_t)extrasCount * 2 > siEnd) extrasCount = 0;
+            } else {
+                continue; // v1 / v4 (32-bit) not handled
+            }
+            if (starts + (uint64_t)startsCount * 2 > siEnd) continue;
+            covered = YES;
+
+            uint64_t from = MAX(lo, mi.address), to = MIN(hi, mi.address + mi.size);
+            uint64_t firstPage = (from - mi.address) / pageSize;
+            uint64_t lastPage = (to - 1 - mi.address) / pageSize;
+            for (uint64_t pg = firstPage; pg <= lastPage && pg < startsCount; pg++) {
+                uint16_t start;
+                memcpy(&start, starts + pg * 2, 2);
+                uint64_t pageVM = mi.address + pg * pageSize;
+                if (pageVM - mi.address + pageSize > mi.size) break;
+                const uint8_t *page = bytes + mi.fileOffset + pg * pageSize;
+                if (version == 2) {
+                    if (start & 0x4000) continue; // no rebase
+                    if (start & 0x8000) {         // several chains: index into page_extras
+                        for (uint32_t e = start & 0x3FFF; e < extrasCount; e++) {
+                            uint16_t x;
+                            memcpy(&x, extras + e * 2, 2);
+                            CDWalkSlideChain(page, pageSize, (uint32_t)(x & 0x3FFF) * 4, version, valueAdd, deltaMask, pageVM, lo, hi, block);
+                            if (x & 0x8000) break;
+                        }
+                    } else {
+                        CDWalkSlideChain(page, pageSize, (uint32_t)start * 4, version, valueAdd, deltaMask, pageVM, lo, hi, block);
+                    }
+                } else {
+                    if (start == 0xFFFF) continue;
+                    CDWalkSlideChain(page, pageSize, start, version, valueAdd, deltaMask, pageVM, lo, hi, block);
+                }
+            }
+        }
+    }
+    return covered;
 }
 
 - (BOOL)readResolvedPointerAtAddress:(uint64_t)address into:(uint64_t *)outValue;

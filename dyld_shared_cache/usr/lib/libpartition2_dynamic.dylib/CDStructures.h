@@ -4,16 +4,3 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#pragma mark Blocks
-
-typedef void (^CDUnknownBlockType)(void); // return type and parameters are unknown
-
-#pragma mark Typedef'd Structures
-
-typedef struct {
-    int _field1;
-    unsigned short _field2;
-    id _field3;
-    id _field4;
-} CDStruct_730b68c1;
-

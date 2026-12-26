@@ -104,8 +104,42 @@
 // mapping table is empty.
 @property (nonatomic, readonly) uint64_t cacheBaseAddress;
 
+// VM address that "small" (relative) method-list name offsets are measured
+// from for every image inside this cache. In a shared cache the builder
+// rewrites each small method entry's `name` field to be a signed 32-bit
+// offset from this single address (the start of the uniqued selector string
+// pool) instead of an offset from the entry's own slot, so a method list
+// copied out of the cache can only be named with this value in hand.
+// Read from the cache header's ObjCOptimizationHeader (macOS 14 / iOS 17 and
+// later) or libobjc's legacy `objc_opt_t` v16 (macOS 13 / iOS 16).
+// 0 when the cache predates shared relative selectors or can't be parsed.
+@property (nonatomic, readonly) uint64_t relativeMethodSelectorBaseAddress;
+
+// Walk the cache's slide info (rebase chains) for every pointer slot in
+// [address, address + length) and report the slot's vmaddr together with the
+// VM address it points at. This is the exact list of pointers in that range:
+// dsc_extractor copies data segments out with the chain encoding intact and
+// without any fixup table, so this is the only reliable way to tell pointers
+// from plain data in an extracted image. Handles slide info v2, v3 and v5.
+// Returns NO when no slide info covers the range (nothing was reported).
+- (BOOL)enumerateRebasesInRange:(uint64_t)address length:(uint64_t)length
+                     usingBlock:(void (^)(uint64_t slotAddress, uint64_t target))block;
+
 // YES if the cache has a mapping covering this vmaddr.
 - (BOOL)containsAddress:(uint64_t)address;
+
+// Exact pointer fixups for a region copied out of this cache. `bytes` holds
+// `length` bytes of the cache's VM range starting at `vmaddr` (typically one
+// __DATA*/__AUTH* segment of a dsc_extractor'd dylib). Every rebase location
+// the cache's slide info (v2, v3 or v5) records inside that range is read
+// from the cache itself, decoded to its unslid target VM address, and
+// written into `bytes`. Slots the slide info doesn't list are left alone, so
+// non-pointer data (list headers, flags, integers) is never touched.
+// Returns the number of pointers written; 0 when the range isn't covered by
+// a mapping with a supported slide-info version.
+- (NSUInteger)applySlideFixupsToBytes:(uint8_t *)bytes
+                               length:(NSUInteger)length
+                               vmaddr:(uint64_t)vmaddr;
 
 // Look up the dyld_shared_cache's unmapped local-symbols pool for the image
 // whose mach_header sits at `imageUnslidVMAddr` (typically the __TEXT segment

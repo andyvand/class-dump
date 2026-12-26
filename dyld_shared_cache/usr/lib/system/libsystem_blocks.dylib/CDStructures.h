@@ -4,12 +4,3 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#pragma mark Named Structures
-
-struct Block_byref {
-    void *_field1;
-    struct Block_byref *_field2;
-    int _field3;
-    unsigned int _field4;
-};
-

@@ -4,22 +4,20 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#import <EventKitUIFramework/__CalendarMessageUIProxyAccessibility_super.h>
-
-@interface (null) : __CalendarMessageUIProxyAccessibility_super
+@interface (null)
 {
 }
 
-+ (Class);
-+ (Class);
-+ (Class);
-+ (Class);
-+ (Class);
-+ (Class);
-+ (Class);
-+ (Class);
 + (id);
-+ (void);
++ (id);
++ (id);
+- (id);
+- (id);
+- (id);
+- (id);
+- (id);
+- (id);
+- (id);
 
 @end
 

@@ -4,10 +4,3 @@
 //  Copyright (C) 1997-2019 Steve Nygard.
 //
 
-#pragma mark Named Structures
-
-struct objc_method_description {
-    SEL _field1;
-    char *_field2;
-};
-

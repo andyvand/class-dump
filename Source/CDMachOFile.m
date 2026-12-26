@@ -50,6 +50,9 @@ static NSString *CDMachOFileMagicNumberDescription(uint32_t magic)
 {
     CDByteOrder _byteOrder;
 
+    // File bytes before any pointer fixups were applied to self.data.
+    NSData *_pristineData;
+
     NSArray *_loadCommands;
     NSArray *_dylibLoadCommands;
     NSArray *_segments;
@@ -68,6 +71,9 @@ static NSString *CDMachOFileMagicNumberDescription(uint32_t magic)
     NSArray *_runPathCommands;
     NSArray *_dyldEnvironment;
     NSArray *_reExportedDylibs;
+
+    // File bytes as loaded, before any chained-fixup rewriting.
+    NSData *_unfixedData;
 
     // Non-zero when this image's mach_header lives at an offset inside its
     // backing NSData (used for LC_FILESET_ENTRY kernelcaches). Segment
@@ -237,6 +243,62 @@ static NSString *CDMachOFileMagicNumberDescription(uint32_t magic)
         [cf applyToMutableData:mutable imageBase:imageBase];
         [self setResolvedData:[mutable copy]];
         return;
+    }
+
+    // Extracted from a dyld_shared_cache and we have that cache: its slide
+    // info lists every pointer slot exactly, so decode those (and only
+    // those) from the untouched file bytes. This replaces the brute-force
+    // guesswork below, which can't tell a packed pointer from a neighbouring
+    // integer pair such as a property-list header.
+    if (self.backingCache != nil) {
+        if (_pristineData == nil) _pristineData = self.data;
+        NSMutableData *mutable = [_pristineData mutableCopy];
+        if (mutable == nil) return;
+        uint8_t *mb = (uint8_t *)[mutable mutableBytes];
+        NSUInteger mlen = [mutable length];
+        NSUInteger applied = 0;
+        for (CDLCSegment *seg in _segments) {
+            NSUInteger off = seg.fileoff, size = seg.filesize;
+            if (size == 0 || off >= mlen) continue;
+            if (size > mlen - off) size = mlen - off;
+            if (seg.initprot & VM_PROT_EXECUTE) continue;
+            if ([seg.name isEqualToString:@"__LINKEDIT"]) continue;
+            applied += [self.backingCache applySlideFixupsToBytes:mb + off length:size vmaddr:(uint64_t)seg.vmaddr];
+        }
+        if (applied > 0) {
+            [self setResolvedData:[mutable copy]];
+            return;
+        }
+        // Not actually an image of this cache (or no usable slide info):
+        // fall through to the heuristics on the data as it stands.
+    } else if (_pristineData == nil) {
+        _pristineData = self.data;
+    }
+
+    // Extracted from a dyld_shared_cache we have at hand: the cache's slide
+    // info names every pointer slot exactly, so rewrite precisely those from
+    // the pristine file bytes (an earlier cache-less pass may already have
+    // guessed at them) and skip the guesswork below.
+    if (self.backingCache != nil) {
+        if (_unfixedData == nil) _unfixedData = self.data;
+        NSMutableData *mutable = [_unfixedData mutableCopy];
+        uint8_t *bytes = (uint8_t *)[mutable mutableBytes];
+        NSUInteger len = [mutable length];
+        BOOL covered = NO;
+        for (CDLCSegment *seg in _segments) {
+            if (seg.filesize == 0 || seg.fileoff + seg.filesize > len) continue;
+            if ([seg.name isEqualToString:@"__TEXT"] || [seg.name isEqualToString:@"__LINKEDIT"]) continue;
+            uint64_t vm = seg.vmaddr, fo = seg.fileoff;
+            if ([self.backingCache enumerateRebasesInRange:vm length:seg.filesize usingBlock:^(uint64_t slot, uint64_t target) {
+                memcpy(bytes + fo + (slot - vm), &target, 8);
+            }]) covered = YES;
+        }
+        if (covered) {
+            [self setResolvedData:[mutable copy]];
+            return;
+        }
+    } else if (_unfixedData == nil) {
+        _unfixedData = self.data;
     }
 
     // No LC_DYLD_CHAINED_FIXUPS — but the data may still contain raw chain
